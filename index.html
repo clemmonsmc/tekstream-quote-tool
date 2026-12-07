@@ -932,28 +932,18 @@ function detectOEMs(){
   var s=(window.lineItems||[]).map(function(it){return((it.sku||'')+' '+(it.description||'')).toUpperCase();}).join(' ');
   return oemDefs().filter(function(o){return o.re.test(s);});
 }
+// The PDF file name follows the quote name shown in the saved-quotes list:
+// "<quote number> - <customer> - <label>". A name the user typed is never replaced.
 function updatePdfFileName(){
   var el=document.getElementById('pdfFileName');
   if(!el||el.dataset.userEdited==='1')return;
-  var d=(document.getElementById('quoteDate')||{}).value||'';
-  if(!/^\d{4}-\d{2}-\d{2}$/.test(d)){
-    var t=new Date();
-    d=t.getFullYear()+'-'+String(t.getMonth()+1).padStart(2,'0')+'-'+String(t.getDate()).padStart(2,'0');
-  }
-  var compact=d.replace(/-/g,'');
+  var qn=((document.getElementById('quoteNumber')||{}).value||'').trim();
   var cn=(document.getElementById('customerName').value||'').trim();
   var label=((document.getElementById('quoteLabel')||{}).value||'').trim();
-  var oems=detectOEMs().map(function(o){return o.name;});
-  // Collision guard: several quotes can share a date, customer and vendor (multiple quotes on
-  // one opportunity), so assign a sequence per date+customer. Assigned once, then persisted
-  // with the quote so it never shifts when other quotes are saved or deleted.
-  var seq=window._fileSeq||1;
-  var parts=['TS-'+compact+'-'+String(seq).padStart(2,'0')];
-  if(cn)parts.push(cn);
-  if(label)parts.push(label);
-  if(oems.length)parts.push(oems.join('-'));
-  el.value=parts.join('_').replace(/[\/\\:*?"<>|]/g,'').trim();
+  el.value=[qn,cn,label].filter(Boolean).join(' - ').replace(/[\/\\:*?"<>|]/g,'').replace(/\s+/g,' ').trim();
 }
+// Names made by the old generator (TS-YYYYMMDD-NN_...) count as generated, not typed.
+function _isLegacyAutoFileName(n){ return /^TS-\d{8}-\d{2}(_|$)/.test(n||''); }
 
 function checkExpiry(el){el.style.borderColor=el.value?"":"#e53e3e";}
 function escH(s){return(s||'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');}
@@ -1045,26 +1035,8 @@ function autoSave() {
       // Refuse to overwrite. Quietly drop this autosave; the saved entry stays intact.
       return;
     }
-    // File-name sequence: assign here, not at name-generation time. A new quote is not in the
-    // saved set until this runs, and _fileSeq persisted across quotes when New Quote was not
-    // clicked, so every quote used to land on 01. Keep an already-assigned number stable.
-    var seq = (existing && existing.state && existing.state.fileSeq) || null;
-    if(!seq){
-      var used = {};
-      saved.forEach(function(q){
-        if(q.key === key) return;
-        var s = q.state || {};
-        if((s.quoteDate||'') === (state.quoteDate||'') &&
-           (s.customerName||'').trim().toLowerCase() === (state.customerName||'').trim().toLowerCase()){
-          used[s.fileSeq || 1] = true;   // a legacy quote with no sequence occupies slot 1
-        }
-      });
-      seq = 1; while(used[seq]) seq++;
-    }
-    state.fileSeq = seq;
-    window._fileSeq = seq;
     window._currentQuoteKey = key;
-    // Refresh the generated name now that the sequence is known (never touches a typed name).
+    // Refresh the generated name now that the quote number is known (never touches a typed name).
     var _pf = document.getElementById('pdfFileName');
     if(_pf && _pf.dataset.userEdited !== '1'){ updatePdfFileName(); state.pdfFileName = _pf.value; }
     saved = saved.filter(function(q){ return q.key !== key; });
@@ -1372,7 +1344,7 @@ function loadRepSettings(){
 }
 
 function getQuoteState(){
-  return{customerName:document.getElementById('customerName').value,contactName:document.getElementById('contactName').value,contactEmail:document.getElementById('contactEmail').value,quoteNumber:document.getElementById('quoteNumber').value,quoteDate:document.getElementById('quoteDate').value,expiryDate:document.getElementById('expiryDate').value,marginPct:document.getElementById('marginPct').value,notes:document.getElementById('notes').value,terms:document.getElementById('terms').value,additionalTerms:(document.getElementById('additionalTerms')||{}).value||'',contractVehicle:(document.getElementById('contractVehicle')||{}).value||'',vehicleTerms:(document.getElementById('vehicleTerms')||{}).value||'',vehicleAws:!!(document.getElementById('vehicleAws')||{}).checked,orderRouting:(document.getElementById('orderRouting')||{}).value||'',preparedByCompany:document.getElementById('preparedByCompany').value,preparedBy:document.getElementById('preparedBy').value,preparedByEmail:document.getElementById('preparedByEmail').value,pdfFileName:(document.getElementById('pdfFileName')||{}).value||'',quoteLabel:(document.getElementById('quoteLabel')||{}).value||'',fileSeq:window._fileSeq||null,shipToAddress:(document.getElementById('shipToAddress')||{}).value||'',shipToCityStateZip:(document.getElementById('shipToCityStateZip')||{}).value||'',shipToPhone:(document.getElementById('shipToPhone')||{}).value||'',vendorName:(document.getElementById('vendorName')||{}).value||'',commissionState:JSON.parse(JSON.stringify(window.commissionState||{servicesRevByGroup:{},aeMultiplier:20,contractCostPct:0})),customerType:(document.getElementById('customerType')||{}).value||'',customerZip:(document.getElementById('customerZip')||{}).value||'',customerState:(document.getElementById('customerState')||{}).value||'',taxRate:(document.getElementById('taxRate')||{}).value||'',taxExempt:!!(document.getElementById('taxExempt')||{}).checked,lineItems:JSON.parse(JSON.stringify(window.lineItems))};
+  return{customerName:document.getElementById('customerName').value,contactName:document.getElementById('contactName').value,contactEmail:document.getElementById('contactEmail').value,quoteNumber:document.getElementById('quoteNumber').value,quoteDate:document.getElementById('quoteDate').value,expiryDate:document.getElementById('expiryDate').value,marginPct:document.getElementById('marginPct').value,notes:document.getElementById('notes').value,terms:document.getElementById('terms').value,additionalTerms:(document.getElementById('additionalTerms')||{}).value||'',contractVehicle:(document.getElementById('contractVehicle')||{}).value||'',vehicleTerms:(document.getElementById('vehicleTerms')||{}).value||'',vehicleAws:!!(document.getElementById('vehicleAws')||{}).checked,orderRouting:(document.getElementById('orderRouting')||{}).value||'',preparedByCompany:document.getElementById('preparedByCompany').value,preparedBy:document.getElementById('preparedBy').value,preparedByEmail:document.getElementById('preparedByEmail').value,pdfFileName:(document.getElementById('pdfFileName')||{}).value||'',pdfFileNameEdited:((document.getElementById('pdfFileName')||{}).dataset||{}).userEdited==='1',quoteLabel:(document.getElementById('quoteLabel')||{}).value||'',fileSeq:window._fileSeq||null,shipToAddress:(document.getElementById('shipToAddress')||{}).value||'',shipToCityStateZip:(document.getElementById('shipToCityStateZip')||{}).value||'',shipToPhone:(document.getElementById('shipToPhone')||{}).value||'',vendorName:(document.getElementById('vendorName')||{}).value||'',commissionState:JSON.parse(JSON.stringify(window.commissionState||{servicesRevByGroup:{},aeMultiplier:20,contractCostPct:0})),customerType:(document.getElementById('customerType')||{}).value||'',customerZip:(document.getElementById('customerZip')||{}).value||'',customerState:(document.getElementById('customerState')||{}).value||'',taxRate:(document.getElementById('taxRate')||{}).value||'',taxExempt:!!(document.getElementById('taxExempt')||{}).checked,lineItems:JSON.parse(JSON.stringify(window.lineItems))};
 }
 function restoreQuoteState(s){
   window._suppressAutoSave=true;
@@ -1412,7 +1384,9 @@ function restoreQuoteState(s){
   };
   var qlEl=document.getElementById('quoteLabel');if(qlEl)qlEl.value=s.quoteLabel||'';
   window._fileSeq=s.fileSeq||null;
-  var pfEl=document.getElementById('pdfFileName');if(pfEl){pfEl.value=s.pdfFileName||'';pfEl.dataset.userEdited=s.pdfFileName?'1':'';}  
+  var pfEl=document.getElementById('pdfFileName');if(pfEl){pfEl.value=s.pdfFileName||'';
+    var typed=(s.pdfFileNameEdited!==undefined)?!!s.pdfFileNameEdited:(!!s.pdfFileName&&!_isLegacyAutoFileName(s.pdfFileName));
+    pfEl.dataset.userEdited=typed?'1':'';}  
   var ctEl=document.getElementById('customerType');if(ctEl)ctEl.value=s.customerType||'';
   var czEl=document.getElementById('customerZip');if(czEl)czEl.value=s.customerZip||'';
   var csEl=document.getElementById('customerState');if(csEl)csEl.value=s.customerState||'';
@@ -1513,7 +1487,7 @@ function renderSavedQuotes(){
         var rest=fnm;
         if(cust)rest=rest.split(cust).join('');            // drop the customer
         rest=rest.replace(/^TS-\d{4}-?\d{2}-?\d{2}(-\d+)?/,'');  // drop the date/sequence prefix
-        rest=rest.replace(/^TS-\d{4}-\d{3}/,'');             // or a legacy quote-number prefix
+        rest=rest.replace(/^TS-\d{4}-\d{3,}/,'');            // or a quote-number prefix
         rest=rest.split('_').join(' ').split(' - ').join(' ');
         rest=rest.replace(/\s+/g,' ').trim();
         if(rest)distinguisher=rest;
