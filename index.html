@@ -1888,18 +1888,14 @@ function applySetTotal(){
   var vadTotals=window.lineItems.map(function(it){return it.unit_price*it.qty;});
   var totalVad=vadTotals.reduce(function(s,v){return s+v;},0);
   if(totalVad<=0){alert('Cannot set total: VAD prices are zero.');return;}
-  // Distribute target proportionally — each line gets its share of target
-  window.lineItems.forEach(function(it,i){
-    var proportion=vadTotals[i]/totalVad;
-    var lineTarget=proportion*target;
-    if(it.qty>0&&it.unit_price>0){
-      var lineUnitTarget=lineTarget/it.qty;
-      var newMargin=(1-it.unit_price/lineUnitTarget)*100;
-      it.margin=Math.round(newMargin*1000000)/1000000;
-    }
-  });
+  // A proportional spread gives every line the same margin: 1 - cost/target. Put that one
+  // margin in the header and clear per-line overrides, so the header shows the true margin
+  // and later header changes reprice every line.
+  var newMargin=Math.round((1-totalVad/target)*100*1000000)/1000000;
+  document.getElementById('marginPct').value=String(newMargin);
+  window.lineItems.forEach(function(it){ it.margin=null; });
   document.getElementById('setTotalInput').value='';
-  render();
+  recalcAll();
 }
 
 window.renderTotalsBox = function(sub){
