@@ -1384,7 +1384,8 @@ function restoreQuoteState(s){
     servicesRevByGroup:(s.commissionState&&s.commissionState.servicesRevByGroup)||{},
     aeMultiplier:(s.commissionState&&typeof s.commissionState.aeMultiplier==='number')?s.commissionState.aeMultiplier:20,
     contractCostPct:(s.commissionState&&typeof s.commissionState.contractCostPct==='number')?s.commissionState.contractCostPct:0,
-    coverFee:!!(s.commissionState&&s.commissionState.coverFee)
+    coverFee:!!(s.commissionState&&s.commissionState.coverFee),
+    feeLabel:(s.commissionState&&s.commissionState.feeLabel)||''
   };
   var qlEl=document.getElementById('quoteLabel');if(qlEl)qlEl.value=s.quoteLabel||'';
   window._fileSeq=s.fileSeq||null;
@@ -2396,6 +2397,7 @@ async function extractVAD(file){
         else if(fp>0){pct+=fp;parts.push((f.label||'Fee')+' '+fp+'%');}
       });
       window.commissionState.contractCostPct=Math.round(pct*10000)/10000;
+      window.commissionState.feeLabel=fees.filter(function(f){return (parseFloat(String(f.amount||'').replace(/[$,]/g,''))||0)>0||(parseFloat(f.percent)||0)>0;}).map(function(f){return String(f.label||'').trim();}).filter(Boolean).join(' + ');
       if(pct>0){window.commissionState.coverFee=true;feeNote=' \u00b7 contract fee '+window.commissionState.contractCostPct+'% priced in ('+parts.join(', ')+')';}
     }
     if(parsed.lineItems&&parsed.lineItems.length)window.loadLineItems(parsed.lineItems);
@@ -3307,6 +3309,19 @@ async function generatePoPdfBlob(){
       renderPoRow(it,lineCounter++,i%2===1);
       groupTotal+=(it.unit_price||0)*(it.qty||0);
     });
+    // Contract fee owed to the VAD (e.g. Carahsoft NC Fee), spread across each year's invoice
+    var _cs=window.commissionState||{}, _fp=parseFloat(_cs.contractCostPct)||0;
+    if(_fp>0&&groupTotal>0){
+      var feeAmt=Math.round(groupTotal*_fp)/100;
+      poNewPageIfNeeded(18);
+      if((lineCounter-1)%2===1){doc.setFillColor(245,248,251);doc.rect(L,y,R-L,18,'F');}
+      doc.setFont('helvetica','normal');doc.setFontSize(8);doc.setTextColor(19,17,18);
+      doc.text(String(lineCounter++),cLine+lineW/2,y+12,{align:'center'});
+      doc.text(doc.splitTextToSize((_cs.feeLabel||'Contract Fee')+' ('+_fp+'%)',itemW+descW-8)[0],cItem+4,y+12);
+      doc.text('$'+fmt(feeAmt),cExt+extW-2,y+12,{align:'right'});
+      y+=18;
+      groupTotal+=feeAmt;
+    }
     poNewPageIfNeeded(22);
     doc.setFillColor(235,243,251);doc.rect(L,y,R-L,18,'F');
     doc.setFont('helvetica','bold');doc.setFontSize(8.5);doc.setTextColor(0,54,88);
