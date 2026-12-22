@@ -566,7 +566,7 @@ window.logoDataUrl = null;
 window.signatureDataUrl = null;
 window.sortState = {col:null,dir:0};
 // Item 8: Margin & Commission state — servicesRev keyed by 'Payment N' label, aeMultiplier + contractCostPct as single global %
-window.commissionState = {servicesRevByGroup:{},aeMultiplier:20,contractCostPct:0};
+window.commissionState = {servicesRevByGroup:{},aeMultiplier:20,contractCostPct:0,coverFee:true};
 
 // ── Supabase cloud persistence + auth (cloud sync of saved quotes) ──────────
 window._sb = null;
@@ -947,7 +947,10 @@ function _isLegacyAutoFileName(n){ return /^TS-\d{8}-\d{2}(_|$)/.test(n||''); }
 
 function checkExpiry(el){el.style.borderColor=el.value?"":"#e53e3e";}
 function escH(s){return(s||'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');}
-function cprice(vad,m){return(!vad||vad<=0||m>=100)?0:vad/(1-m/100);}
+// Contract fee (e.g. Carahsoft "NC Fee"): when the quote is set to cover it, the fee is added
+// to cost before margin, so the margin % holds after the fee is paid.
+function feeFactor(){var cs=window.commissionState||{};return cs.coverFee?1+((cs.contractCostPct||0)/100):1;}
+function cprice(vad,m){return(!vad||vad<=0||m>=100)?0:vad*feeFactor()/(1-m/100);}
 function fmt(n){return n.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});}
 function fmtPlain(n){
   // For input fields — no commas, drop trailing .00 if integer
@@ -1380,7 +1383,8 @@ function restoreQuoteState(s){
   window.commissionState={
     servicesRevByGroup:(s.commissionState&&s.commissionState.servicesRevByGroup)||{},
     aeMultiplier:(s.commissionState&&typeof s.commissionState.aeMultiplier==='number')?s.commissionState.aeMultiplier:20,
-    contractCostPct:(s.commissionState&&typeof s.commissionState.contractCostPct==='number')?s.commissionState.contractCostPct:0
+    contractCostPct:(s.commissionState&&typeof s.commissionState.contractCostPct==='number')?s.commissionState.contractCostPct:0,
+    coverFee:!!(s.commissionState&&s.commissionState.coverFee)
   };
   var qlEl=document.getElementById('quoteLabel');if(qlEl)qlEl.value=s.quoteLabel||'';
   window._fileSeq=s.fileSeq||null;
@@ -1891,7 +1895,7 @@ function applySetTotal(){
   // A proportional spread gives every line the same margin: 1 - cost/target. Put that one
   // margin in the header and clear per-line overrides, so the header shows the true margin
   // and later header changes reprice every line.
-  var newMargin=Math.round((1-totalVad/target)*100*1000000)/1000000;
+  var newMargin=Math.round((1-totalVad*feeFactor()/target)*100*1000000)/1000000;
   document.getElementById('marginPct').value=String(newMargin);
   window.lineItems.forEach(function(it){ it.margin=null; });
   document.getElementById('setTotalInput').value='';
@@ -1952,7 +1956,7 @@ function custExtBlur(el,i){
   // Earlier rounding to 3 decimal places caused visible \$ drift on large ext values
   // (e.g. typing \$216,016.85 displayed as \$216,019.39 because margin rounded up).
   // For display, the margin input renders a rounded version; storage stays exact.
-  if(vad){var mg=(1-vad/(v/lineItems[i].qty))*100;lineItems[i].margin=mg;}
+  if(vad){var mg=(1-vad*feeFactor()/(v/lineItems[i].qty))*100;lineItems[i].margin=mg;}
   el.value=fmt(v);
   // Full re-render so per-payment subtotals + margin column + commission panel all refresh.
   render();
@@ -1974,6 +1978,11 @@ function updateAeMultiplier(val){
   var n=parseFloat(clean);
   window.commissionState.aeMultiplier=isNaN(n)?20:n;
   recomputeCommissionCells();
+  autoSave();
+}
+function setCoverFee(on){
+  window.commissionState.coverFee=!!on;
+  render();   // customer prices change
   autoSave();
 }
 function updateContractCostPct(val){
@@ -2102,13 +2111,16 @@ function renderCommissionPanel(){
   h+=totCell('cm_tc_total','$'+fmt(T.tekCost))+'</tr>';
 
   // Row 3: Contract Cost % (single editable col 1; read-only display in 2+)
-  h+='<tr style="background:#fafbfc"><td style="padding:7px 12px;color:#131112">Contract Cost %</td>';
+  var coverFee=!!(window.commissionState&&window.commissionState.coverFee);
+  h+='<tr style="background:#fafbfc"><td style="padding:7px 12px;color:#131112">Contract Cost %'
+    +'<label style="display:block;font-size:11px;color:#717174;font-weight:400;margin-top:2px;cursor:pointer">'
+    +'<input type="checkbox" '+(coverFee?'checked ':'')+'onchange="setCoverFee(this.checked)" style="width:auto;margin:0 4px 0 0;vertical-align:-1px">Customer price covers this fee</label></td>';
   rows.forEach(function(r,i){
     if(i===0){
       h+='<td style="text-align:right;padding:5px 8px;white-space:nowrap">'
         +'<input type="text" inputmode="decimal" value="'+contractPct+'" '
         +'style="width:60px;text-align:right;font-size:12px;border:1px solid #d0d8e0;border-radius:4px;padding:4px 6px" '
-        +'oninput="updateContractCostPct(this.value)" autocomplete="off"> %'
+        +'oninput="updateContractCostPct(this.value)" onchange="if(window.commissionState.coverFee)render()" autocomplete="off"> %'
         +'</td>';
     } else {
       h+='<td data-cm-contract-readonly style="text-align:right;padding:7px 12px;color:#717174">'+contractPct+'%</td>';
@@ -2303,7 +2315,7 @@ function newQuote(){
   var qlEl=document.getElementById('quoteLabel'); if(qlEl)qlEl.value='';
   window._fileSeq=null; window._currentQuoteKey=null;
   // Item 8: Reset commission state
-  window.commissionState={servicesRevByGroup:{},aeMultiplier:20,contractCostPct:0};
+  window.commissionState={servicesRevByGroup:{},aeMultiplier:20,contractCostPct:0,coverFee:true};
   window.sortState={col:null,dir:0};
   document.getElementById('preparedByCompany').value='TekStream';
   document.getElementById('terms').value='Net 30';
@@ -2371,6 +2383,21 @@ async function extractVAD(file){
     else{document.getElementById('expiryDate').value='';document.getElementById('expiryDate').style.borderColor='#e53e3e';}
     // Fill anything the VAD quote left out (contact, ship-to, tax profile) from the customer directory.
     if(typeof applyCustomerDefaults==='function')applyCustomerDefaults(document.getElementById('customerName').value);
+    // Contract fees on the VAD quote (e.g. Carahsoft "NC Fee", Internet2 contract fee %): fill
+    // Contract Cost % and price the fee in. A $ fee becomes a % of the quote's line-item total.
+    var feeNote='';
+    if(parsed.lineItems&&parsed.lineItems.length){
+      var fees=Array.isArray(parsed.fees)?parsed.fees:[];
+      var base=parsed.lineItems.reduce(function(t,it){return t+(parseFloat(String(it.unit_price||0).replace(/[$,]/g,''))||0)*(parseFloat(it.qty)||1);},0);
+      var pct=0, parts=[];
+      fees.forEach(function(f){
+        var amt=parseFloat(String(f.amount||'').replace(/[$,]/g,''))||0, fp=parseFloat(f.percent)||0;
+        if(amt>0&&base>0){pct+=amt/base*100;parts.push((f.label||'Fee')+' $'+fmt(amt));}
+        else if(fp>0){pct+=fp;parts.push((f.label||'Fee')+' '+fp+'%');}
+      });
+      window.commissionState.contractCostPct=Math.round(pct*10000)/10000;
+      if(pct>0){window.commissionState.coverFee=true;feeNote=' \u00b7 contract fee '+window.commissionState.contractCostPct+'% priced in ('+parts.join(', ')+')';}
+    }
     if(parsed.lineItems&&parsed.lineItems.length)window.loadLineItems(parsed.lineItems);
     // Item 7: Auto-populate VAD Name dropdown from detected VAD
     var vadAutoSet='';
@@ -2386,7 +2413,7 @@ async function extractVAD(file){
         }
       }
     }
-    document.getElementById('extractStatus').textContent='\u2713 Extracted '+(parsed.lineItems&&parsed.lineItems.length||0)+' line items'+(parsed.vad?' ('+parsed.vad+')':'')+(vadAutoSet?' \u2192 VAD set to '+vadAutoSet:'');
+    document.getElementById('extractStatus').textContent='\u2713 Extracted '+(parsed.lineItems&&parsed.lineItems.length||0)+' line items'+(parsed.vad?' ('+parsed.vad+')':'')+(vadAutoSet?' \u2192 VAD set to '+vadAutoSet:'')+feeNote;
   }catch(e){document.getElementById('extractStatus').textContent='Error: '+e.message;}
 }
 window.loadLineItems=function(items){window.lineItems=items.map(function(it,idx){return{sku:String(it.sku||''),description:String(it.description||''),qty:parseFloat(it.qty)||1,unit_price:parseFloat(String(it.unit_price||'0').replace(/[$,]/g,''))||0,start_date:String(it.start_date||''),end_date:String(it.end_date||''),margin:null,is_saas:window.detectSaas({sku:it.sku,description:it.description}),originalIndex:idx};});window.sortState={col:null,dir:0};render();};
