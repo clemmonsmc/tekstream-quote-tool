@@ -472,7 +472,7 @@ window.quoteState = function(){
 window.lineTax = function(it, rate){
   if(window.quoteIsExempt()) return 0;
   if(!it.is_saas) return 0;                  // Non-SaaS (services, licenses, anything else): never taxed, any state.
-  var ext = itemCprice(it, parseFloat(document.getElementById('marginPct').value)||0) * (it.qty||0);
+  var ext = lineExt(it,parseFloat(document.getElementById('marginPct').value)||0);
   if(ext<=0) return 0;
   var rule=window.taxRuleFor(window.quoteState());
   if(!rule) return ext*rate;                 // unknown state -> use looked-up rate
@@ -506,7 +506,7 @@ window.taxLabel = function(items){
   var m=parseFloat(document.getElementById('marginPct').value)||0;
   var sub=0, taxable=0, tax=0;
   (items||[]).forEach(function(it){
-    var ext=itemCprice(it,m)*(it.qty||0); sub+=ext;
+    var ext=lineExt(it,m); sub+=ext;
     var t=window.lineTax(it,rate); if(t>0){ taxable+=ext; tax+=t; }
   });
   if(!eff || tax<=0) return 'Sales Tax';
@@ -526,8 +526,9 @@ window.computeTaxByGroup = function(){
   var groups=groupByYear(window.lineItems);
   function rowFor(label, items){
     var sub=0, tax=0;
-    items.forEach(function(it){ sub+=itemCprice(it,m)*(it.qty||0); tax+=window.lineTax(it,rate); });
-    return {label:label, items:items, subtotal:sub, tax:tax, total:sub+tax};
+    items.forEach(function(it){ sub+=lineExt(it,m); tax+=window.lineTax(it,rate); });
+    sub=Math.round(sub*100)/100; tax=Math.round(tax*100)/100;   // payment subtotal = sum of line exts; tax rounded per payment
+    return {label:label, items:items, subtotal:sub, tax:tax, total:Math.round((sub+tax)*100)/100};
   }
   if(!groups){ return [rowFor('Total', window.lineItems)]; }
   return groups.map(function(g){ return rowFor(g.label, g.items); });
@@ -537,7 +538,7 @@ window.computeTaxByGroup = function(){
 window.pdfGroupTax = function(items){
   var rate=window.quoteTaxRate();
   var t=0; items.forEach(function(it){ t+=window.lineTax(it,rate); });
-  return t;
+  return Math.round(t*100)/100;
 };
 window.quoteHasTaxContext = function(){ return window.quoteTaxRate()>0 || window.quoteIsExempt(); };
 window.lookupTaxRate = async function(){
@@ -960,6 +961,10 @@ function fmtPlain(n){
 }
 function effectiveMargin(it,globalM){return(it.margin!==null&&it.margin!==undefined&&it.margin!=='')? parseFloat(it.margin):globalM;}
 function itemCprice(it,globalM){return cprice(it.unit_price,effectiveMargin(it,globalM));}
+// Customer Ext. $ for a line, rounded to the cent. Every subtotal and total is a sum of these,
+// so what's printed adds up: lines -> payment subtotals -> all payments.
+function lineExt(it,globalM){var x=itemCprice(it,globalM)*(it.qty||0);return Math.round((x+(x>=0?1:-1)*1e-9)*100)/100;}
+function sumCents(arr){return Math.round(arr.reduce(function(t,v){return t+Math.round(v*100);},0))/100;}
 
 // ── Auto-save ─────────────────────────────────────────────────────────────
 var _autoSaveTimer = null;
@@ -1561,7 +1566,7 @@ function applySort(items){
       case 'unit':va=+a.unit_price||0;vb=+b.unit_price||0;break;
       case 'ext':va=(+a.unit_price||0)*(+a.qty||0);vb=(+b.unit_price||0)*(+b.qty||0);break;
       case 'margin':va=effectiveMargin(a,m);vb=effectiveMargin(b,m);break;
-      case 'cust':va=itemCprice(a,m)*a.qty;vb=itemCprice(b,m)*b.qty;break;
+      case 'cust':va=lineExt(a,m);vb=lineExt(b,m);break;
       default:return 0;
     }
     if(va<vb)return -1*dir;
@@ -1845,7 +1850,7 @@ function marginInput(el,i){
 }
 function renderRow(it,i,m){
   var em=effectiveMargin(it,m);
-  var cp=cprice(it.unit_price,em),ext=cp*it.qty,h='<tr data-row="'+i+'">';
+  var cp=cprice(it.unit_price,em),ext=lineExt(it,m),h='<tr data-row="'+i+'">';
   // Col 1: drag handle
   h+='<td style="text-align:center;padding:2px"><span class="drag-handle" draggable="true" data-idx="'+i+'" title="Drag to reorder" style="cursor:grab;color:#ccc;font-size:14px;user-select:none">&#8942;</span></td>';
   // Col 2: SKU
@@ -1864,7 +1869,7 @@ function renderRow(it,i,m){
   h+='<td style="text-align:right"><input type="number" value="'+mval+'" data-prev="'+mval+'" min="0" max="99" step="0.125" placeholder="'+m+'" style="width:52px" title="Line margin override" onkeydown="marginKey(this,event)" oninput="marginInput(this,'+i+')" onchange="render()" autocomplete="off"></td>';
   var hasOverride=(it.margin!==null&&it.margin!==undefined&&it.margin!=='');
   // Col 10: Margin$
-  var marginDollarLine=(cp-it.unit_price)*it.qty;
+  var marginDollarLine=ext-it.unit_price*it.qty;
   var marginColor=marginDollarLine>0?'#2d7a4f':marginDollarLine<0?'#c00':'#717174';
   var marginDollarStr=marginDollarLine!==0?fmt(Math.abs(marginDollarLine)):'';
   if(marginDollarLine<0)marginDollarStr='-'+marginDollarStr;
@@ -1896,9 +1901,20 @@ function applySetTotal(){
   // A proportional spread gives every line the same margin: 1 - cost/target. Put that one
   // margin in the header and clear per-line overrides, so the header shows the true margin
   // and later header changes reprice every line.
-  var newMargin=Math.round((1-totalVad*feeFactor()/target)*100*1000000)/1000000;
-  document.getElementById('marginPct').value=String(newMargin);
   window.lineItems.forEach(function(it){ it.margin=null; });
+  // Lines round to the cent and the total is their sum, so search for the header margin whose
+  // rounded total lands on the target (or as close as cents allow). Total rises with margin.
+  function r8(x){return Math.round(x*1e8)/1e8;}
+  function totAt(mm){return sumCents(window.lineItems.map(function(it){return lineExt(it,mm);}));}
+  var m0=(1-totalVad*feeFactor()/target)*100, lo=m0-0.01, hi=m0+0.01, best=r8(m0), bestD=Math.abs(totAt(best)-target);
+  for(var k=0;k<60&&bestD>0.0001;k++){
+    var mid=r8((lo+hi)/2), t=totAt(mid), d=Math.abs(t-target);
+    if(d<bestD-1e-9){best=mid;bestD=d;}
+    if(t<target)lo=mid; else hi=mid;
+    if(hi-lo<1e-8)break;
+  }
+  var newMargin=best;
+  document.getElementById('marginPct').value=String(newMargin);
   document.getElementById('setTotalInput').value='';
   recalcAll();
 }
@@ -1931,7 +1947,7 @@ window.renderTotalsBox = function(sub){
 function updateTotalsOnly(){
   var m=parseFloat(document.getElementById('marginPct').value)||0;
   var vt=window.lineItems.reduce(function(s,it){return s+it.unit_price*it.qty;},0);
-  var sub=window.lineItems.reduce(function(s,it){return s+itemCprice(it,m)*it.qty;},0);
+  var sub=window.lineItems.reduce(function(s,it){return s+lineExt(it,m);},0);
   window.renderTotalsBox(sub);
   updateMarginDollar(m,sub,vt);
   if(window.lineItems.length) autoSave();
@@ -2002,12 +2018,12 @@ function recomputeCommissionCells(){
   var rows=[];
   if(!groups){
     var vt=window.lineItems.reduce(function(s,it){return s+(it.unit_price||0)*(it.qty||0);},0);
-    var ct=window.lineItems.reduce(function(s,it){return s+itemCprice(it,m)*(it.qty||0);},0);
+    var ct=window.lineItems.reduce(function(s,it){return s+lineExt(it,m);},0);
     rows.push({label:'Payment 1',invoiced:ct,cost:vt});
   } else {
     groups.forEach(function(grp){
       var vt=grp.items.reduce(function(s,it){return s+(it.unit_price||0)*(it.qty||0);},0);
-      var ct=grp.items.reduce(function(s,it){return s+itemCprice(it,m)*(it.qty||0);},0);
+      var ct=grp.items.reduce(function(s,it){return s+lineExt(it,m);},0);
       rows.push({label:grp.label,invoiced:ct,cost:vt});
     });
   }
@@ -2068,12 +2084,12 @@ function renderCommissionPanel(){
   var rows=[];
   if(!groups){
     var vt=window.lineItems.reduce(function(s,it){return s+(it.unit_price||0)*(it.qty||0);},0);
-    var ct=window.lineItems.reduce(function(s,it){return s+itemCprice(it,m)*(it.qty||0);},0);
+    var ct=window.lineItems.reduce(function(s,it){return s+lineExt(it,m);},0);
     rows.push({label:'Payment 1',invoiced:ct,cost:vt});
   } else {
     groups.forEach(function(grp){
       var vt=grp.items.reduce(function(s,it){return s+(it.unit_price||0)*(it.qty||0);},0);
-      var ct=grp.items.reduce(function(s,it){return s+itemCprice(it,m)*(it.qty||0);},0);
+      var ct=grp.items.reduce(function(s,it){return s+lineExt(it,m);},0);
       rows.push({label:grp.label,invoiced:ct,cost:vt});
     });
   }
@@ -2243,9 +2259,9 @@ function render(){
       applySort(grp.items).forEach(function(it){
         var i=window.lineItems.indexOf(it);
         var cp=itemCprice(it,m);
-        gt+=cp*it.qty;
+        var ext=lineExt(it,m);gt+=ext;
         vadExt+=it.unit_price*it.qty;
-        marginTotal+=(cp-it.unit_price)*it.qty;
+        marginTotal+=ext-it.unit_price*it.qty;
         h+=renderRow(it,i,m);
       });
       var mColor=marginTotal>0?'#2d7a4f':marginTotal<0?'#c00':'#717174';
@@ -2273,7 +2289,7 @@ function render(){
   }
   area.innerHTML=h;
   var vt=window.lineItems.reduce(function(s,it){return s+it.unit_price*it.qty;},0);
-  var sub=window.lineItems.reduce(function(s,it){return s+itemCprice(it,m)*it.qty;},0);
+  var sub=window.lineItems.reduce(function(s,it){return s+lineExt(it,m);},0);
   window.renderTotalsBox(sub);
   updateMarginDollar(m,sub,vt);
   if(window.lineItems.length) autoSave();
@@ -2291,14 +2307,14 @@ function recalcLive(){
   var mh=document.getElementById('marginHint'); if(mh)mh.textContent=m>0?m+'% margin applied':'';
   window.lineItems.forEach(function(it,i){
     var row=document.querySelector('tr[data-row="'+i+'"]'); if(!row)return;
-    var em=effectiveMargin(it,m),cp=cprice(it.unit_price,em),ext=cp*it.qty;
+    var em=effectiveMargin(it,m),cp=cprice(it.unit_price,em),ext=lineExt(it,m);
     var c=row.querySelector('[data-cell="vadext"]'); if(c)c.textContent=(it.unit_price*it.qty>0?fmt(it.unit_price*it.qty):'\u2014');
     c=row.querySelector('[data-cell="margindollar"]');
-    if(c){var md=(cp-it.unit_price)*it.qty;var ms=md!==0?fmt(Math.abs(md)):'';if(md<0)ms='-'+ms;c.style.color=md>0?'#2d7a4f':md<0?'#c00':'#717174';c.textContent=ms;}
+    if(c){var md=ext-it.unit_price*it.qty;var ms=md!==0?fmt(Math.abs(md)):'';if(md<0)ms='-'+ms;c.style.color=md>0?'#2d7a4f':md<0?'#c00':'#717174';c.textContent=ms;}
     c=row.querySelector('[data-cell="custunit"]'); if(c)c.textContent=(cp>0?fmt(cp):'\u2014');
     var ci=row.querySelector('input.cust-price'); if(ci&&document.activeElement!==ci)ci.value=(ext>0?fmt(ext):'\u2014');
   });
-  var sub=window.lineItems.reduce(function(s,it){return s+itemCprice(it,m)*it.qty;},0);
+  var sub=window.lineItems.reduce(function(s,it){return s+lineExt(it,m);},0);
   var vt=window.lineItems.reduce(function(s,it){return s+it.unit_price*it.qty;},0);
   window.renderTotalsBox(sub);
   updateMarginDollar(m,sub,vt);
@@ -2439,7 +2455,7 @@ function sfdcBuildPayments(){
   var label=((document.getElementById('quoteLabel')||{}).value||'').trim();
   var n=groups.length;
   return groups.map(function(grp,i){
-    var gross=grp.items.reduce(function(s,it){return s+itemCprice(it,m)*(it.qty||0);},0);
+    var gross=grp.items.reduce(function(s,it){return s+lineExt(it,m);},0);
     var cost=grp.items.reduce(function(s,it){return s+(it.unit_price||0)*(it.qty||0);},0);
     var gm=gross-cost, cmm=gm-cost*(contractPct/100);
     var key=grp.start?(grp.start+'|'+(grp.end||'')):SFDC_PAYMENT_KEY_NONE;
@@ -2659,7 +2675,7 @@ async function generatePdfBlob(){
   function drawColHeaders(){doc.setFillColor(0,54,88);doc.rect(L,y,R-L,20,'F');doc.setFont('helvetica','bold');doc.setFontSize(8.5);doc.setTextColor(255,255,255);doc.text('SKU',colSku,y+14);doc.text('Description',colDesc,y+14);doc.text('Qty',colQty+qtyW,y+14,{align:'right'});doc.text('Unit Price',colPr+priceW,y+14,{align:'right'});doc.text('Extended',colEx,y+14,{align:'right'});y+=20;}
   var subtotal=0;
   function renderPdfRow(it,idx,alt){
-    var cp=itemCprice(it,m),ext=cp*it.qty;subtotal+=ext;
+    var cp=itemCprice(it,m),ext=lineExt(it,m);subtotal+=ext;
     var skuL=doc.splitTextToSize(it.sku||'',skuW-4),descL=doc.splitTextToSize(it.description||'',descW-4);
     var nL=Math.max(skuL.length,descL.length,1),rowH=nL*11+10;
     newPageIfNeeded(rowH);
@@ -2680,7 +2696,7 @@ async function generatePdfBlob(){
   newPageIfNeeded(80);
   y+=6;doc.setDrawColor(91,148,203);doc.setLineWidth(0.5);doc.line(R-190,y,R,y);y+=14;
   doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);
-  if(window.quoteHasTaxContext()){var _tt=0;window.lineItems.forEach(function(it){_tt+=window.lineTax(it,window.quoteTaxRate());});doc.setFontSize(9);doc.setFont('helvetica','normal');doc.setTextColor(60,60,60);doc.text('Subtotal',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});y+=14;(function(){var _tl=window.taxLabel(window.lineItems);doc.text(_tl,_tl.length>18?R-280:R-186,y);})();doc.text('$'+fmt(_tt),R-4,y,{align:'right'});y+=15;doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal+_tt),R-4,y,{align:'right'});}else{doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});}
+  if(window.quoteHasTaxContext()){var _tt=sumCents(window.computeTaxByGroup().map(function(g){return g.tax;}));doc.setFontSize(9);doc.setFont('helvetica','normal');doc.setTextColor(60,60,60);doc.text('Subtotal',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});y+=14;(function(){var _tl=window.taxLabel(window.lineItems);doc.text(_tl,_tl.length>18?R-280:R-186,y);})();doc.text('$'+fmt(_tt),R-4,y,{align:'right'});y+=15;doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal+_tt),R-4,y,{align:'right'});}else{doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});}
   y+=28;doc.setFont('helvetica','normal');doc.setFontSize(8);doc.setTextColor(113,113,116);
   doc.text('Payment terms: '+tm+(pdfGroups?'  |  Invoiced annually':''),L,y);y+=12;
   doc.text('This quote is valid through the expiration date above. All prices are in USD.',L,y);y+=12;
@@ -2792,7 +2808,7 @@ async function previewPdf(){
   function newPageIfNeeded(n){if(y+n>692){doc.addPage();y=48;}}
   function drawColHeaders(){doc.setFillColor(0,54,88);doc.rect(L,y,R-L,20,'F');doc.setFont('helvetica','bold');doc.setFontSize(8.5);doc.setTextColor(255,255,255);doc.text('SKU',colSku,y+14);doc.text('Description',colDesc,y+14);doc.text('Qty',colQty+qtyW,y+14,{align:'right'});doc.text('Unit Price',colPr+priceW,y+14,{align:'right'});doc.text('Extended',colEx,y+14,{align:'right'});y+=20;}
   var subtotal=0;
-  function renderPdfRow(it,idx,alt){var cp=itemCprice(it,m),ext=cp*it.qty;subtotal+=ext;var skuL=doc.splitTextToSize(it.sku||'',skuW-4),descL=doc.splitTextToSize(it.description||'',descW-4);var nL=Math.max(skuL.length,descL.length,1),rowH=nL*11+10;newPageIfNeeded(rowH);if(alt){doc.setFillColor(235,243,251);doc.rect(L,y,R-L,rowH,'F');}doc.setFont('helvetica','normal');doc.setTextColor(19,17,18);doc.setFontSize(8.5);doc.text(skuL,colSku,y+9);doc.text(descL,colDesc,y+9);var mid=y+rowH/2+3;doc.text(it.qty.toLocaleString(),colQty+qtyW,mid,{align:'right'});doc.text(cp>0?'$'+fmt(cp):'\u2014',colPr+priceW,mid,{align:'right'});doc.text(ext>0?'$'+fmt(ext):'\u2014',colEx,mid,{align:'right'});y+=rowH;}
+  function renderPdfRow(it,idx,alt){var cp=itemCprice(it,m),ext=lineExt(it,m);subtotal+=ext;var skuL=doc.splitTextToSize(it.sku||'',skuW-4),descL=doc.splitTextToSize(it.description||'',descW-4);var nL=Math.max(skuL.length,descL.length,1),rowH=nL*11+10;newPageIfNeeded(rowH);if(alt){doc.setFillColor(235,243,251);doc.rect(L,y,R-L,rowH,'F');}doc.setFont('helvetica','normal');doc.setTextColor(19,17,18);doc.setFontSize(8.5);doc.text(skuL,colSku,y+9);doc.text(descL,colDesc,y+9);var mid=y+rowH/2+3;doc.text(it.qty.toLocaleString(),colQty+qtyW,mid,{align:'right'});doc.text(cp>0?'$'+fmt(cp):'\u2014',colPr+priceW,mid,{align:'right'});doc.text(ext>0?'$'+fmt(ext):'\u2014',colEx,mid,{align:'right'});y+=rowH;}
   if(!pdfGroups){drawColHeaders();window.lineItems.forEach(function(it,i){renderPdfRow(it,i,i%2===1);});}
   else{pdfGroups.forEach(function(grp){newPageIfNeeded(36);doc.setFillColor(91,148,203);doc.rect(L,y,R-L,16,'F');
       doc.setFont('helvetica','bold');doc.setFontSize(9);doc.setTextColor(255,255,255);
@@ -2801,7 +2817,7 @@ async function previewPdf(){
   newPageIfNeeded(80);
   y+=6;doc.setDrawColor(91,148,203);doc.setLineWidth(0.5);doc.line(R-190,y,R,y);y+=14;
   doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);
-  if(window.quoteHasTaxContext()){var _tt=0;window.lineItems.forEach(function(it){_tt+=window.lineTax(it,window.quoteTaxRate());});doc.setFontSize(9);doc.setFont('helvetica','normal');doc.setTextColor(60,60,60);doc.text('Subtotal',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});y+=14;(function(){var _tl=window.taxLabel(window.lineItems);doc.text(_tl,_tl.length>18?R-280:R-186,y);})();doc.text('$'+fmt(_tt),R-4,y,{align:'right'});y+=15;doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal+_tt),R-4,y,{align:'right'});}else{doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});}
+  if(window.quoteHasTaxContext()){var _tt=sumCents(window.computeTaxByGroup().map(function(g){return g.tax;}));doc.setFontSize(9);doc.setFont('helvetica','normal');doc.setTextColor(60,60,60);doc.text('Subtotal',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});y+=14;(function(){var _tl=window.taxLabel(window.lineItems);doc.text(_tl,_tl.length>18?R-280:R-186,y);})();doc.text('$'+fmt(_tt),R-4,y,{align:'right'});y+=15;doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal+_tt),R-4,y,{align:'right'});}else{doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});}
   y+=28;doc.setFont('helvetica','normal');doc.setFontSize(8);doc.setTextColor(113,113,116);
   doc.text('Payment terms: '+tm+(pdfGroups?'  |  Invoiced annually':''),L,y);y+=12;
   doc.text('This quote is valid through the expiration date above. All prices are in USD.',L,y);y+=12;
@@ -2899,7 +2915,7 @@ async function previewPdf(){
   function drawColHeaders(){doc.setFillColor(0,54,88);doc.rect(L,y,R-L,20,'F');doc.setFont('helvetica','bold');doc.setFontSize(8.5);doc.setTextColor(255,255,255);doc.text('SKU',colSku,y+14);doc.text('Description',colDesc,y+14);doc.text('Qty',colQty+qtyW,y+14,{align:'right'});doc.text('Unit Price',colPr+priceW,y+14,{align:'right'});doc.text('Extended',colEx,y+14,{align:'right'});y+=20;}
   var subtotal=0;
   function renderPdfRow(it,idx,alt){
-    var cp=itemCprice(it,m),ext=cp*it.qty;subtotal+=ext;
+    var cp=itemCprice(it,m),ext=lineExt(it,m);subtotal+=ext;
     var skuL=doc.splitTextToSize(it.sku||'',skuW-4),descL=doc.splitTextToSize(it.description||'',descW-4);
     var nL=Math.max(skuL.length,descL.length,1),rowH=nL*11+10;
     newPageIfNeeded(rowH);
@@ -2920,7 +2936,7 @@ async function previewPdf(){
   newPageIfNeeded(80);
   y+=6;doc.setDrawColor(91,148,203);doc.setLineWidth(0.5);doc.line(R-190,y,R,y);y+=14;
   doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);
-  if(window.quoteHasTaxContext()){var _tt=0;window.lineItems.forEach(function(it){_tt+=window.lineTax(it,window.quoteTaxRate());});doc.setFontSize(9);doc.setFont('helvetica','normal');doc.setTextColor(60,60,60);doc.text('Subtotal',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});y+=14;(function(){var _tl=window.taxLabel(window.lineItems);doc.text(_tl,_tl.length>18?R-280:R-186,y);})();doc.text('$'+fmt(_tt),R-4,y,{align:'right'});y+=15;doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal+_tt),R-4,y,{align:'right'});}else{doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});}
+  if(window.quoteHasTaxContext()){var _tt=sumCents(window.computeTaxByGroup().map(function(g){return g.tax;}));doc.setFontSize(9);doc.setFont('helvetica','normal');doc.setTextColor(60,60,60);doc.text('Subtotal',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});y+=14;(function(){var _tl=window.taxLabel(window.lineItems);doc.text(_tl,_tl.length>18?R-280:R-186,y);})();doc.text('$'+fmt(_tt),R-4,y,{align:'right'});y+=15;doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal+_tt),R-4,y,{align:'right'});}else{doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});}
   y+=28;doc.setFont('helvetica','normal');doc.setFontSize(8);doc.setTextColor(113,113,116);
   doc.text('Payment terms: '+tm+(pdfGroups?'  |  Invoiced annually':''),L,y);y+=12;
   doc.text('This quote is valid through the expiration date above. All prices are in USD.',L,y);y+=12;
@@ -3019,7 +3035,7 @@ async function downloadPdf(){
   function drawColHeaders(){doc.setFillColor(0,54,88);doc.rect(L,y,R-L,20,'F');doc.setFont('helvetica','bold');doc.setFontSize(8.5);doc.setTextColor(255,255,255);doc.text('SKU',colSku,y+14);doc.text('Description',colDesc,y+14);doc.text('Qty',colQty+qtyW,y+14,{align:'right'});doc.text('Unit Price',colPr+priceW,y+14,{align:'right'});doc.text('Extended',colEx,y+14,{align:'right'});y+=20;}
   var subtotal=0;
   function renderPdfRow(it,idx,alt){
-    var cp=itemCprice(it,m),ext=cp*it.qty;subtotal+=ext;
+    var cp=itemCprice(it,m),ext=lineExt(it,m);subtotal+=ext;
     var skuL=doc.splitTextToSize(it.sku||'',skuW-4),descL=doc.splitTextToSize(it.description||'',descW-4);
     var nL=Math.max(skuL.length,descL.length,1),rowH=nL*11+10;
     newPageIfNeeded(rowH);
@@ -3052,7 +3068,7 @@ async function downloadPdf(){
   newPageIfNeeded(80);
   y+=6;doc.setDrawColor(91,148,203);doc.setLineWidth(0.5);doc.line(R-190,y,R,y);y+=14;
   doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);
-  if(window.quoteHasTaxContext()){var _tt=0;window.lineItems.forEach(function(it){_tt+=window.lineTax(it,window.quoteTaxRate());});doc.setFontSize(9);doc.setFont('helvetica','normal');doc.setTextColor(60,60,60);doc.text('Subtotal',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});y+=14;(function(){var _tl=window.taxLabel(window.lineItems);doc.text(_tl,_tl.length>18?R-280:R-186,y);})();doc.text('$'+fmt(_tt),R-4,y,{align:'right'});y+=15;doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal+_tt),R-4,y,{align:'right'});}else{doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});}
+  if(window.quoteHasTaxContext()){var _tt=sumCents(window.computeTaxByGroup().map(function(g){return g.tax;}));doc.setFontSize(9);doc.setFont('helvetica','normal');doc.setTextColor(60,60,60);doc.text('Subtotal',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});y+=14;(function(){var _tl=window.taxLabel(window.lineItems);doc.text(_tl,_tl.length>18?R-280:R-186,y);})();doc.text('$'+fmt(_tt),R-4,y,{align:'right'});y+=15;doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal+_tt),R-4,y,{align:'right'});}else{doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});}
   y+=28;doc.setFont('helvetica','normal');doc.setFontSize(8);doc.setTextColor(113,113,116);
   doc.text('Payment terms: '+tm+(pdfGroups?'  |  Invoiced annually':''),L,y);y+=12;
   doc.text('This quote is valid through the expiration date above. All prices are in USD.',L,y);y+=12;
@@ -3110,10 +3126,10 @@ async function downloadPdf(){
 }
 async function previewPdf(){
   // Re-run PDF generation but open in new tab instead of downloading
-  var pdfGroups=groupByYear(window.lineItems);var jsPDF=window.jspdf.jsPDF;var m=parseFloat(document.getElementById('marginPct').value)||0;var cn=document.getElementById('customerName').value||'Customer';var co=document.getElementById('contactName').value||'';var ce=document.getElementById('contactEmail').value||'';var qn=document.getElementById('quoteNumber').value||'TS-QUOTE';var qd=document.getElementById('quoteDate').value;var ed=document.getElementById('expiryDate').value;var nt=document.getElementById('notes').value;var tm=document.getElementById('terms').value||'Net 30';var pb=document.getElementById('preparedBy').value||'';var pbc=document.getElementById('preparedByCompany').value||'TekStream';var pbe=document.getElementById('preparedByEmail').value||'';var logoSrc=window.logoDataUrl||'';var doc=new jsPDF({unit:'pt',format:'letter'});var W=612,L=48,R=564;doc.setFillColor(0,54,88);doc.rect(0,0,W,68,'F');if(logoSrc&&logoSrc.startsWith('data:')){try{var li=new Image();await new Promise(function(res,rej){li.onload=res;li.onerror=rej;li.src=logoSrc;});doc.addImage(logoSrc,'PNG',L,11,li.naturalWidth*(46/li.naturalHeight),46);}catch(e){doc.setFont('helvetica','bold');doc.setFontSize(18);doc.setTextColor(255,255,255);doc.text('TekStream',L,36);}}doc.setFillColor(91,148,203);doc.rect(0,68,W,5,'F');doc.setFont('helvetica','bold');doc.setFontSize(9);doc.setTextColor(255,255,255);doc.text('Quote #  '+qn,R,28,{align:'right'});doc.setFont('helvetica','normal');doc.text('Date:  '+qd,R,42,{align:'right'});doc.text('Expires:  '+ed,R,56,{align:'right'});doc.setFont('helvetica','bold');doc.setFontSize(22);doc.setTextColor(0,54,88);doc.text('Quote',L,108);doc.setFillColor(235,243,251);doc.roundedRect(L,118,210,70,3,3,'F');doc.setFontSize(8);doc.setFont('helvetica','bold');doc.setTextColor(91,148,203);doc.text('PREPARED FOR',L+10,133);doc.setFont('helvetica','bold');doc.setFontSize(12);doc.setTextColor(0,54,88);doc.text(cn,L+10,149);doc.setFont('helvetica','normal');doc.setFontSize(9);doc.setTextColor(113,113,116);if(co)doc.text(co,L+10,161);if(ce)doc.text(ce,L+10,173);doc.setFontSize(8);doc.setFont('helvetica','bold');doc.setTextColor(91,148,203);doc.text('PREPARED BY',R-200,133);doc.setFont('helvetica','bold');doc.setFontSize(12);doc.setTextColor(0,54,88);doc.text(pbc,R-200,149);doc.setFont('helvetica','normal');doc.setFontSize(9);doc.setTextColor(113,113,116);if(pb)doc.text(pb,R-200,161);if(pbe)doc.text(pbe,R-200,173);var y=210;if(nt){doc.setFont('helvetica','normal');doc.setFontSize(10);doc.setTextColor(60,60,60);var lines=doc.splitTextToSize(nt,R-L);doc.text(lines,L,y);y+=lines.length*13+14;}var skuW=(R-L)*0.13,dateW=50,qtyW=30,priceW=62,extW=70,descW=(R-L)-skuW-qtyW-priceW-extW-10,colSku=L+4,colDesc=L+skuW+4,colQty=colDesc+descW+2,colPr=colQty+qtyW+4,colEx=R-4;function newPageIfNeeded(n){if(y+n>692){doc.addPage();y=48;}}function drawColHeaders(){doc.setFillColor(0,54,88);doc.rect(L,y,R-L,20,'F');doc.setFont('helvetica','bold');doc.setFontSize(8.5);doc.setTextColor(255,255,255);doc.text('SKU',colSku,y+14);doc.text('Description',colDesc,y+14);doc.text('Qty',colQty+qtyW,y+14,{align:'right'});doc.text('Unit Price',colPr+priceW,y+14,{align:'right'});doc.text('Extended',colEx,y+14,{align:'right'});y+=20;}var subtotal=0;function renderPdfRow(it,idx,alt){var cp=itemCprice(it,m),ext=cp*it.qty;subtotal+=ext;var skuL=doc.splitTextToSize(it.sku||'',skuW-4),descL=doc.splitTextToSize(it.description||'',descW-4),nL=Math.max(skuL.length,descL.length,1),rowH=nL*11+10;newPageIfNeeded(rowH);if(alt){doc.setFillColor(235,243,251);doc.rect(L,y,R-L,rowH,'F');}doc.setFont('helvetica','normal');doc.setTextColor(19,17,18);doc.setFontSize(8.5);doc.text(skuL,colSku,y+9);doc.text(descL,colDesc,y+9);var mid=y+rowH/2+3;doc.text(it.qty.toLocaleString(),colQty+qtyW,mid,{align:'right'});doc.text(cp>0?'$'+fmt(cp):'—',colPr+priceW,mid,{align:'right'});doc.text(ext>0?'$'+fmt(ext):'—',colEx,mid,{align:'right'});y+=rowH;}if(!pdfGroups){drawColHeaders();window.lineItems.forEach(function(it,i){renderPdfRow(it,i,i%2===1);});}else{pdfGroups.forEach(function(grp){newPageIfNeeded(36);doc.setFillColor(91,148,203);doc.rect(L,y,R-L,16,'F');
+  var pdfGroups=groupByYear(window.lineItems);var jsPDF=window.jspdf.jsPDF;var m=parseFloat(document.getElementById('marginPct').value)||0;var cn=document.getElementById('customerName').value||'Customer';var co=document.getElementById('contactName').value||'';var ce=document.getElementById('contactEmail').value||'';var qn=document.getElementById('quoteNumber').value||'TS-QUOTE';var qd=document.getElementById('quoteDate').value;var ed=document.getElementById('expiryDate').value;var nt=document.getElementById('notes').value;var tm=document.getElementById('terms').value||'Net 30';var pb=document.getElementById('preparedBy').value||'';var pbc=document.getElementById('preparedByCompany').value||'TekStream';var pbe=document.getElementById('preparedByEmail').value||'';var logoSrc=window.logoDataUrl||'';var doc=new jsPDF({unit:'pt',format:'letter'});var W=612,L=48,R=564;doc.setFillColor(0,54,88);doc.rect(0,0,W,68,'F');if(logoSrc&&logoSrc.startsWith('data:')){try{var li=new Image();await new Promise(function(res,rej){li.onload=res;li.onerror=rej;li.src=logoSrc;});doc.addImage(logoSrc,'PNG',L,11,li.naturalWidth*(46/li.naturalHeight),46);}catch(e){doc.setFont('helvetica','bold');doc.setFontSize(18);doc.setTextColor(255,255,255);doc.text('TekStream',L,36);}}doc.setFillColor(91,148,203);doc.rect(0,68,W,5,'F');doc.setFont('helvetica','bold');doc.setFontSize(9);doc.setTextColor(255,255,255);doc.text('Quote #  '+qn,R,28,{align:'right'});doc.setFont('helvetica','normal');doc.text('Date:  '+qd,R,42,{align:'right'});doc.text('Expires:  '+ed,R,56,{align:'right'});doc.setFont('helvetica','bold');doc.setFontSize(22);doc.setTextColor(0,54,88);doc.text('Quote',L,108);doc.setFillColor(235,243,251);doc.roundedRect(L,118,210,70,3,3,'F');doc.setFontSize(8);doc.setFont('helvetica','bold');doc.setTextColor(91,148,203);doc.text('PREPARED FOR',L+10,133);doc.setFont('helvetica','bold');doc.setFontSize(12);doc.setTextColor(0,54,88);doc.text(cn,L+10,149);doc.setFont('helvetica','normal');doc.setFontSize(9);doc.setTextColor(113,113,116);if(co)doc.text(co,L+10,161);if(ce)doc.text(ce,L+10,173);doc.setFontSize(8);doc.setFont('helvetica','bold');doc.setTextColor(91,148,203);doc.text('PREPARED BY',R-200,133);doc.setFont('helvetica','bold');doc.setFontSize(12);doc.setTextColor(0,54,88);doc.text(pbc,R-200,149);doc.setFont('helvetica','normal');doc.setFontSize(9);doc.setTextColor(113,113,116);if(pb)doc.text(pb,R-200,161);if(pbe)doc.text(pbe,R-200,173);var y=210;if(nt){doc.setFont('helvetica','normal');doc.setFontSize(10);doc.setTextColor(60,60,60);var lines=doc.splitTextToSize(nt,R-L);doc.text(lines,L,y);y+=lines.length*13+14;}var skuW=(R-L)*0.13,dateW=50,qtyW=30,priceW=62,extW=70,descW=(R-L)-skuW-qtyW-priceW-extW-10,colSku=L+4,colDesc=L+skuW+4,colQty=colDesc+descW+2,colPr=colQty+qtyW+4,colEx=R-4;function newPageIfNeeded(n){if(y+n>692){doc.addPage();y=48;}}function drawColHeaders(){doc.setFillColor(0,54,88);doc.rect(L,y,R-L,20,'F');doc.setFont('helvetica','bold');doc.setFontSize(8.5);doc.setTextColor(255,255,255);doc.text('SKU',colSku,y+14);doc.text('Description',colDesc,y+14);doc.text('Qty',colQty+qtyW,y+14,{align:'right'});doc.text('Unit Price',colPr+priceW,y+14,{align:'right'});doc.text('Extended',colEx,y+14,{align:'right'});y+=20;}var subtotal=0;function renderPdfRow(it,idx,alt){var cp=itemCprice(it,m),ext=lineExt(it,m);subtotal+=ext;var skuL=doc.splitTextToSize(it.sku||'',skuW-4),descL=doc.splitTextToSize(it.description||'',descW-4),nL=Math.max(skuL.length,descL.length,1),rowH=nL*11+10;newPageIfNeeded(rowH);if(alt){doc.setFillColor(235,243,251);doc.rect(L,y,R-L,rowH,'F');}doc.setFont('helvetica','normal');doc.setTextColor(19,17,18);doc.setFontSize(8.5);doc.text(skuL,colSku,y+9);doc.text(descL,colDesc,y+9);var mid=y+rowH/2+3;doc.text(it.qty.toLocaleString(),colQty+qtyW,mid,{align:'right'});doc.text(cp>0?'$'+fmt(cp):'—',colPr+priceW,mid,{align:'right'});doc.text(ext>0?'$'+fmt(ext):'—',colEx,mid,{align:'right'});y+=rowH;}if(!pdfGroups){drawColHeaders();window.lineItems.forEach(function(it,i){renderPdfRow(it,i,i%2===1);});}else{pdfGroups.forEach(function(grp){newPageIfNeeded(36);doc.setFillColor(91,148,203);doc.rect(L,y,R-L,16,'F');
       doc.setFont('helvetica','bold');doc.setFontSize(9);doc.setTextColor(255,255,255);
       var pdfGrpLabel=grp.label+(grp.start||grp.end?'  |  Service Dates: '+fmtDateDisplay(grp.start)+(grp.end?' \u2013 '+fmtDateDisplay(grp.end):''):'');
-      doc.text(pdfGrpLabel,L+6,y+11);y+=16;drawColHeaders();var prev=subtotal;grp.items.forEach(function(it,i){renderPdfRow(it,i,i%2===1);});var gs=subtotal-prev;newPageIfNeeded(20);doc.setFillColor(235,243,251);doc.rect(L,y,R-L,14,'F');doc.setFont('helvetica','bold');doc.setFontSize(8.5);doc.setTextColor(0,54,88);doc.text(grp.label+' Subtotal',colPr+priceW,y+10,{align:'right'});doc.text('$'+fmt(gs),colEx,y+10,{align:'right'});y+=18;if(window.quoteHasTaxContext()){var _gt=window.pdfGroupTax(grp.items);newPageIfNeeded(28);doc.setFont('helvetica','normal');doc.setFontSize(8.5);doc.setTextColor(60,60,60);doc.text('Sales Tax'+(window.quoteIsExempt()?' (exempt)':''),colPr+priceW,y+9,{align:'right'});doc.text('$'+fmt(_gt),colEx,y+9,{align:'right'});y+=13;doc.setFont('helvetica','bold');doc.setTextColor(0,54,88);doc.text(grp.label+' Total',colPr+priceW,y+9,{align:'right'});doc.text('$'+fmt(gs+_gt),colEx,y+9,{align:'right'});y+=16;}});}newPageIfNeeded(80);y+=6;doc.setDrawColor(91,148,203);doc.setLineWidth(0.5);doc.line(R-190,y,R,y);y+=14;doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);if(window.quoteHasTaxContext()){var _tt=0;window.lineItems.forEach(function(it){_tt+=window.lineTax(it,window.quoteTaxRate());});doc.setFontSize(9);doc.setFont('helvetica','normal');doc.setTextColor(60,60,60);doc.text('Subtotal',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});y+=14;(function(){var _tl=window.taxLabel(window.lineItems);doc.text(_tl,_tl.length>18?R-280:R-186,y);})();doc.text('$'+fmt(_tt),R-4,y,{align:'right'});y+=15;doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal+_tt),R-4,y,{align:'right'});}else{doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});}y+=28;doc.setFont('helvetica','normal');doc.setFontSize(8);doc.setTextColor(113,113,116);doc.text('Payment terms: '+tm+(pdfGroups?'  |  Invoiced annually':''),L,y);y+=12;doc.text('This quote is valid through the expiration date above. All prices are in USD.',L,y);y+=12;doc.text('Quote subject to change without notice.',L,y);doc.setFillColor(0,54,88);doc.rect(0,748,W,6,'F');doc.setFillColor(91,148,203);doc.rect(0,754,W,14,'F');doc.setFont('helvetica','normal');doc.setFontSize(7.5);doc.setTextColor(255,255,255);doc.text('Copyright © TekStream Solutions, LLC 2026 | tekstream.com | Confidential',W/2,763,{align:'center'});
+      doc.text(pdfGrpLabel,L+6,y+11);y+=16;drawColHeaders();var prev=subtotal;grp.items.forEach(function(it,i){renderPdfRow(it,i,i%2===1);});var gs=subtotal-prev;newPageIfNeeded(20);doc.setFillColor(235,243,251);doc.rect(L,y,R-L,14,'F');doc.setFont('helvetica','bold');doc.setFontSize(8.5);doc.setTextColor(0,54,88);doc.text(grp.label+' Subtotal',colPr+priceW,y+10,{align:'right'});doc.text('$'+fmt(gs),colEx,y+10,{align:'right'});y+=18;if(window.quoteHasTaxContext()){var _gt=window.pdfGroupTax(grp.items);newPageIfNeeded(28);doc.setFont('helvetica','normal');doc.setFontSize(8.5);doc.setTextColor(60,60,60);doc.text('Sales Tax'+(window.quoteIsExempt()?' (exempt)':''),colPr+priceW,y+9,{align:'right'});doc.text('$'+fmt(_gt),colEx,y+9,{align:'right'});y+=13;doc.setFont('helvetica','bold');doc.setTextColor(0,54,88);doc.text(grp.label+' Total',colPr+priceW,y+9,{align:'right'});doc.text('$'+fmt(gs+_gt),colEx,y+9,{align:'right'});y+=16;}});}newPageIfNeeded(80);y+=6;doc.setDrawColor(91,148,203);doc.setLineWidth(0.5);doc.line(R-190,y,R,y);y+=14;doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);if(window.quoteHasTaxContext()){var _tt=sumCents(window.computeTaxByGroup().map(function(g){return g.tax;}));doc.setFontSize(9);doc.setFont('helvetica','normal');doc.setTextColor(60,60,60);doc.text('Subtotal',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});y+=14;(function(){var _tl=window.taxLabel(window.lineItems);doc.text(_tl,_tl.length>18?R-280:R-186,y);})();doc.text('$'+fmt(_tt),R-4,y,{align:'right'});y+=15;doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(0,54,88);doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal+_tt),R-4,y,{align:'right'});}else{doc.text('Total (USD)',R-186,y);doc.text('$'+fmt(subtotal),R-4,y,{align:'right'});}y+=28;doc.setFont('helvetica','normal');doc.setFontSize(8);doc.setTextColor(113,113,116);doc.text('Payment terms: '+tm+(pdfGroups?'  |  Invoiced annually':''),L,y);y+=12;doc.text('This quote is valid through the expiration date above. All prices are in USD.',L,y);y+=12;doc.text('Quote subject to change without notice.',L,y);doc.setFillColor(0,54,88);doc.rect(0,748,W,6,'F');doc.setFillColor(91,148,203);doc.rect(0,754,W,14,'F');doc.setFont('helvetica','normal');doc.setFontSize(7.5);doc.setTextColor(255,255,255);doc.text('Copyright © TekStream Solutions, LLC 2026 | tekstream.com | Confidential',W/2,763,{align:'center'});
   // Open in new tab instead of downloading
 
   
@@ -3402,12 +3418,12 @@ async function downloadMarginSummaryPdf(){
     var pmts=[];
     if(!groups){
       var vt=window.lineItems.reduce(function(s,it){return s+(it.unit_price||0)*(it.qty||0);},0);
-      var ct=window.lineItems.reduce(function(s,it){return s+itemCprice(it,m)*(it.qty||0);},0);
+      var ct=window.lineItems.reduce(function(s,it){return s+lineExt(it,m);},0);
       pmts.push({label:'Payment 1',start:'',end:'',invoiced:ct,cost:vt});
     } else {
       groups.forEach(function(grp){
         var vt=grp.items.reduce(function(s,it){return s+(it.unit_price||0)*(it.qty||0);},0);
-        var ct=grp.items.reduce(function(s,it){return s+itemCprice(it,m)*(it.qty||0);},0);
+        var ct=grp.items.reduce(function(s,it){return s+lineExt(it,m);},0);
         pmts.push({label:grp.label,start:grp.start||'',end:grp.end||'',invoiced:ct,cost:vt});
       });
     }
